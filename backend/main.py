@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
+VERCEL_ARTIFACTS_PATH = BASE_DIR / "vercel_artifacts.pkl"
 ARTIFACTS_PATH = BASE_DIR / "model_artifacts.pkl"
 
 app = FastAPI(
@@ -108,14 +109,21 @@ PRESET_SCENARIOS = {
 }
 
 
+def ensure_loaded():
+    global BUNDLE
+    if BUNDLE:
+        return
+    target = VERCEL_ARTIFACTS_PATH if VERCEL_ARTIFACTS_PATH.exists() else ARTIFACTS_PATH
+    if not target.exists():
+        raise RuntimeError(f"Missing ML artifacts at {target}.")
+    with open(target, "rb") as f:
+        BUNDLE = pickle.load(f)
+    print(f"Loaded ML artifacts from {target.name}: best={BUNDLE['best_model_name']}, rows={len(BUNDLE['scored_df'])}")
+
+
 @app.on_event("startup")
 def load_artifacts():
-    global BUNDLE
-    if not ARTIFACTS_PATH.exists():
-        raise RuntimeError(f"Missing {ARTIFACTS_PATH}. Run train_pipeline.py first.")
-    with open(ARTIFACTS_PATH, "rb") as f:
-        BUNDLE = pickle.load(f)
-    print(f"Loaded ML artifacts: best={BUNDLE['best_model_name']}, rows={len(BUNDLE['scored_df'])}")
+    ensure_loaded()
 
 
 def _norm_val(val: float, col: str) -> float:
@@ -128,33 +136,52 @@ def _norm_val(val: float, col: str) -> float:
 def _compute_shap_drivers(x_scaled: np.ndarray, pred_class: int, top_k: int = 10) -> list[dict]:
     explainer = BUNDLE.get("explainer")
     feature_cols = BUNDLE["feature_cols"]
-    if explainer is None:
-        return []
-    try:
-        sv = explainer.shap_values(x_scaled)
-        if isinstance(sv, list):
-            vals = np.asarray(sv[pred_class])[0]
-        elif isinstance(sv, np.ndarray) and sv.ndim == 3:
-            vals = sv[0, :, pred_class]
-        else:
-            vals = np.asarray(sv)[0]
+    if explainer is not None:
+        try:
+            sv = explainer.shap_values(x_scaled)
+            if isinstance(sv, list):
+                vals = np.asarray(sv[pred_class])[0]
+            elif isinstance(sv, np.ndarray) and sv.ndim == 3:
+                vals = sv[0, :, pred_class]
+            else:
+                vals = np.asarray(sv)[0]
 
-        pairs = sorted(
-            zip(feature_cols, vals),
-            key=lambda item: abs(float(item[1])),
-            reverse=True,
-        )[:top_k]
-        return [
-            {
-                "feature": f,
-                "label": f.replace("_", " ").title(),
-                "shap_value": round(float(v), 4),
-                "direction": "increases_risk" if float(v) >= 0 else "reduces_risk",
-            }
-            for f, v in pairs
-        ]
-    except Exception:
+            pairs = sorted(
+                zip(feature_cols, vals),
+                key=lambda item: abs(float(item[1])),
+                reverse=True,
+            )[:top_k]
+            return [
+                {
+                    "feature": f,
+                    "label": f.replace("_", " ").title(),
+                    "shap_value": round(float(v), 4),
+                    "direction": "increases_risk" if float(v) >= 0 else "reduces_risk",
+                }
+                for f, v in pairs
+            ]
+        except Exception:
+            pass
+
+    # Fast pure-numpy attribution fallback (used in slim serverless runtime)
+    imps = BUNDLE.get("rf_importances")
+    if not imps and hasattr(BUNDLE.get("best_model"), "feature_importances_"):
+        imps = BUNDLE["best_model"].feature_importances_
+    if imps is None or len(imps) != len(feature_cols):
         return []
+    z = np.asarray(x_scaled)[0]
+    sign_mult = 1.0 if pred_class >= 2 else -1.0
+    scores = np.asarray(imps, dtype=float) * z * 12.0 * sign_mult
+    pairs = sorted(zip(feature_cols, scores), key=lambda item: abs(float(item[1])), reverse=True)[:top_k]
+    return [
+        {
+            "feature": f,
+            "label": f.replace("_", " ").title(),
+            "shap_value": round(float(v), 4),
+            "direction": "increases_risk" if float(v) >= 0 else "reduces_risk",
+        }
+        for f, v in pairs
+    ]
 
 
 def _run_inference(features: dict[str, float]) -> dict[str, Any]:

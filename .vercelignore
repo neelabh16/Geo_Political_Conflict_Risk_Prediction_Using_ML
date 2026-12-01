@@ -1,0 +1,6 @@
+backend/model_artifacts.pkl
+backend/data.xlsx
+geopolitical_conflict_coloured.xlsx
+Geo_Political_Conflict_Risk_Prediction.ipynb
+Dockerfile
+render.yaml
